@@ -13,9 +13,6 @@ BOT_NAME_TH = "SLAVE"
 BOT_NAME_EN = "SLAVE"
 
 OPENROUTER_ENDPOINT = "https://openrouter.ai/api/v1/chat/completions"
-OPENROUTER_MODELS = [
-    "openrouter/free",
-]
 
 GEMINI_MODELS = [
     "gemini-2.5-flash",
@@ -232,9 +229,9 @@ def _read_local_secrets_file() -> str:
         if path.is_file():
             try:
                 content = path.read_text(encoding="utf-8-sig")
-                for var_name in ("OPENROUTER_API_KEY", "GEMINI_API_KEY"):
+                for var_name in ("GEMINI_API_KEY", "OPENROUTER_API_KEY"):
                     m = re.search(rf'{var_name}\s*=\s*["\']([^"\']+)["\']', content)
-                    if m:
+                    if m and m.group(1).strip():
                         return m.group(1).strip()
             except Exception:
                 pass
@@ -244,7 +241,7 @@ def _read_local_secrets_file() -> str:
 def _is_valid_key_format(key: str) -> bool:
     k = key.strip()
     return (
-        (k.startswith("sk-or-") or k.startswith("AIza") or k.startswith("AQ."))
+        (k.startswith("AQ.") or k.startswith("AIza") or k.startswith("sk-or-"))
         and len(k) >= 25
         and (" " not in k)
     )
@@ -252,25 +249,63 @@ def _is_valid_key_format(key: str) -> bool:
 
 def get_api_key() -> str:
     try:
-        for var_name in ("OPENROUTER_API_KEY", "GEMINI_API_KEY"):
+        for var_name in ("GEMINI_API_KEY", "OPENROUTER_API_KEY"):
             secret_key = st.secrets.get(var_name, "")
-            if secret_key:
+            if secret_key and str(secret_key).strip():
                 return str(secret_key).strip()
     except Exception:
         pass
     local_key = _read_local_secrets_file()
     if local_key:
         return local_key
-    for var_name in ("OPENROUTER_API_KEY", "GEMINI_API_KEY"):
+    for var_name in ("GEMINI_API_KEY", "OPENROUTER_API_KEY"):
         env_key = os.getenv(var_name, "").strip()
         if env_key:
             return env_key
     return str(st.session_state.get("slave_runtime_api_key", "")).strip()
 
 
+def _detect_provider(api_key: str) -> str:
+    return "openrouter" if api_key.startswith("sk-or-") else "gemini"
+
+
+@st.cache_data(ttl=1800, show_spinner=False)
+def _get_openrouter_free_candidates() -> list[str]:
+    preferred = []
+    others = []
+    skip_keywords = ("r1", "think", "reason", "qwq", "o1", "o3")
+    fast_keywords = ("flash", "gemma", "llama-3.3", "llama-3.1", "mistral", "qwen", "gpt")
+    try:
+        req = urllib.request.Request(
+            "https://openrouter.ai/api/v1/models",
+            headers={"Accept": "application/json"},
+            method="GET",
+        )
+        with urllib.request.urlopen(req, timeout=6) as resp:
+            data = json.loads(resp.read().decode("utf-8")).get("data", [])
+        for item in data:
+            mid = str(item.get("id") or "")
+            ctx = int(item.get("context_length") or 0)
+            if not mid.endswith(":free") or ctx < 24000:
+                continue
+            low = mid.lower()
+            if any(k in low for k in skip_keywords):
+                continue
+            if any(k in low for k in fast_keywords):
+                preferred.append(mid)
+            else:
+                others.append(mid)
+    except Exception:
+        pass
+
+    candidates = (preferred + others)[:3]
+    candidates.extend(["openrouter/free", "openrouter/free"])
+    return candidates
+
+
 def _call_openrouter_api(api_key: str, system_instruction: str, history: list) -> tuple[str, str]:
     messages = [{"role": "system", "content": system_instruction}]
-    for msg in history[-14:]:
+    for msg in history[-6:]:
         role = "user" if msg["role"] == "user" else "assistant"
         text = str(msg.get("content", "")).strip()
         if not text:
@@ -279,13 +314,14 @@ def _call_openrouter_api(api_key: str, system_instruction: str, history: list) -
             continue
         messages.append({"role": role, "content": text})
 
+    models_to_try = _get_openrouter_free_candidates()
     last_err = ""
-    for model in OPENROUTER_MODELS:
+    for model in models_to_try:
         payload = {
             "model": model,
             "messages": messages,
             "temperature": 0.25,
-            "max_tokens": 1200,
+            "max_tokens": 2800,
         }
         body = json.dumps(payload).encode("utf-8")
         req = urllib.request.Request(
@@ -300,41 +336,51 @@ def _call_openrouter_api(api_key: str, system_instruction: str, history: list) -
             method="POST",
         )
         try:
-            with urllib.request.urlopen(req, timeout=45) as resp:
+            with urllib.request.urlopen(req, timeout=30) as resp:
                 raw = json.loads(resp.read().decode("utf-8"))
+            if "error" in raw:
+                err_msg = (
+                    raw["error"].get("message", str(raw["error"]))
+                    if isinstance(raw["error"], dict)
+                    else str(raw["error"])
+                )
+                last_err = f"{model}: {err_msg[:220]}"
+                continue
             choices = raw.get("choices", [])
             if choices:
-                msg_obj = choices[0].get("message", {})
-                text = str(msg_obj.get("content") or "").strip()
+                msg_obj = choices[0].get("message", {}) or {}
+                content = msg_obj.get("content")
+                if isinstance(content, list):
+                    text = "".join(
+                        p.get("text", "") for p in content if isinstance(p, dict)
+                    ).strip()
+                else:
+                    text = str(content or "").strip()
                 if text:
                     used_model = str(raw.get("model") or model)
                     return text, used_model
-            last_err = "Empty response from OpenRouter."
+                finish = choices[0].get("finish_reason", "unknown")
+                last_err = f"{model}: empty content (finish_reason={finish})"
+            else:
+                last_err = f"{model}: no choices returned"
         except urllib.error.HTTPError as e:
             err_body = ""
             try:
                 err_body = e.read().decode("utf-8", errors="ignore")
             except Exception:
                 pass
-            last_err = f"HTTP {e.code}: {err_body[:300]}"
+            last_err = f"HTTP {e.code} ({model}): {err_body[:260]}"
             if e.code in (401, 402, 403):
                 break
         except Exception as e:
-            last_err = str(e)
+            last_err = f"{model}: {e}"
 
-    raise RuntimeError(last_err)
-
-
-def _build_gemini_endpoint(api_key: str, model: str) -> str:
-    q_key = urllib.parse.quote(api_key, safe="")
-    if api_key.startswith("AQ."):
-        return f"https://aiplatform.googleapis.com/v1/publishers/google/models/{model}:generateContent?key={q_key}"
-    return f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={q_key}"
+    raise RuntimeError(last_err or "OpenRouter returned no usable response.")
 
 
-def _build_gemini_contents(system_instruction: str, history: list, embed_system: bool) -> list:
+def _build_gemini_contents(history: list) -> list:
     cleaned = []
-    for msg in history[-14:]:
+    for msg in history[-12:]:
         role = "user" if msg["role"] == "user" else "model"
         text = str(msg.get("content", "")).strip()
         if not text:
@@ -345,88 +391,73 @@ def _build_gemini_contents(system_instruction: str, history: list, embed_system:
             cleaned[-1]["parts"][0]["text"] += "\n\n" + text
         else:
             cleaned.append({"role": role, "parts": [{"text": text}]})
-
-    if embed_system:
-        prefix = [
-            {
-                "role": "user",
-                "parts": [
-                    {
-                        "text": (
-                            "[SYSTEM INSTRUCTIONS & KNOWLEDGE BASE — FOLLOW STRICTLY]\n\n"
-                            f"{system_instruction}"
-                        )
-                    }
-                ],
-            },
-            {
-                "role": "model",
-                "parts": [
-                    {
-                        "text": (
-                            "รับทราบครับ ผม SLAVE (ทาส) พร้อมปฏิบัติตามกฎทุกข้อ "
-                            "และตอบคำถามเฉพาะข้อมูลในแดชบอร์ด FruitBlend24 อย่างสุภาพและแม่นยำครับ"
-                        )
-                    }
-                ],
-            },
-        ]
-        return prefix + cleaned
     return cleaned
 
 
-def _call_gemini_api(api_key: str, system_instruction: str, history: list) -> tuple[str, str]:
-    use_vertex_v1 = api_key.startswith("AQ.")
-    contents = _build_gemini_contents(system_instruction, history, embed_system=use_vertex_v1)
+def _post_gemini_request(api_key: str, model: str, body: bytes, use_header: bool) -> dict:
+    base_url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+    if use_header:
+        url = base_url
+        headers = {
+            "Content-Type": "application/json",
+            "x-goog-api-key": api_key,
+        }
+    else:
+        q_key = urllib.parse.quote(api_key, safe="")
+        url = f"{base_url}?key={q_key}"
+        headers = {"Content-Type": "application/json"}
 
+    req = urllib.request.Request(url, data=body, headers=headers, method="POST")
+    with urllib.request.urlopen(req, timeout=35) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def _call_gemini_api(api_key: str, system_instruction: str, history: list) -> tuple[str, str]:
+    contents = _build_gemini_contents(history)
     payload = {
         "contents": contents,
+        "systemInstruction": {"parts": [{"text": system_instruction}]},
         "generationConfig": {
             "temperature": 0.25,
             "maxOutputTokens": 1200,
         },
     }
-    if not use_vertex_v1:
-        payload["systemInstruction"] = {"parts": [{"text": system_instruction}]}
-
     body = json.dumps(payload).encode("utf-8")
 
     last_err = ""
     for model in GEMINI_MODELS:
-        url = _build_gemini_endpoint(api_key, model)
-        req = urllib.request.Request(
-            url,
-            data=body,
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
-        try:
-            with urllib.request.urlopen(req, timeout=35) as resp:
-                raw = json.loads(resp.read().decode("utf-8"))
-            candidates = raw.get("candidates", [])
-            if candidates:
-                parts = candidates[0].get("content", {}).get("parts", [])
-                text = "".join(p.get("text", "") for p in parts if "text" in p).strip()
-                if text:
-                    return text, model
-            last_err = "Empty response from model."
-        except urllib.error.HTTPError as e:
-            err_body = ""
+        for use_header in (True, False):
             try:
-                err_body = e.read().decode("utf-8", errors="ignore")
-            except Exception:
-                pass
-            last_err = f"HTTP {e.code}: {err_body[:260]}"
-            if e.code in (401, 403):
+                raw = _post_gemini_request(api_key, model, body, use_header=use_header)
+                candidates = raw.get("candidates", [])
+                if candidates:
+                    parts = candidates[0].get("content", {}).get("parts", [])
+                    text = "".join(p.get("text", "") for p in parts if "text" in p).strip()
+                    if text:
+                        return text, model
+                last_err = f"{model}: empty response from Gemini API."
                 break
-        except Exception as e:
-            last_err = str(e)
+            except urllib.error.HTTPError as e:
+                err_body = ""
+                try:
+                    err_body = e.read().decode("utf-8", errors="ignore")
+                except Exception:
+                    pass
+                last_err = f"HTTP {e.code} ({model}): {err_body[:300]}"
+                if e.code in (400, 401, 403) and use_header:
+                    continue
+                if e.code in (401, 403):
+                    raise RuntimeError(last_err)
+                break
+            except Exception as e:
+                last_err = f"{model}: {e}"
+                break
 
-    raise RuntimeError(last_err)
+    raise RuntimeError(last_err or "Gemini API returned no usable response.")
 
 
 def call_llm_api(api_key: str, system_instruction: str, history: list) -> tuple[str, str]:
-    if api_key.startswith("sk-or-"):
+    if _detect_provider(api_key) == "openrouter":
         return _call_openrouter_api(api_key, system_instruction, history)
     return _call_gemini_api(api_key, system_instruction, history)
 
@@ -550,8 +581,11 @@ def render_slave_chatbot_page(
         thinking_txt = "SLAVE (ทาส) กำลังตรวจสอบข้อมูลในแดชบอร์ด..."
         scope_title = "ขอบเขตการทำงาน: เฉพาะแดชบอร์ด FruitBlend24 เท่านั้น"
         scope_sub = "อธิบายการทำงาน · อ้างอิงแหล่งที่มาของตัวเลขและชีต Excel · ตอบคำถามวิเคราะห์ · แนะนำวิธีใช้งาน"
-        no_key_msg = "ยังไม่ได้ตั้งค่า OPENROUTER_API_KEY ใน Streamlit Secrets กรุณาใส่ OpenRouter API Key (sk-or-v1-...) ด้านล่างเพื่อเริ่มใช้งาน"
-        key_input_lbl = "ใส่ OpenRouter API Key (sk-or-v1-...)"
+        no_key_msg = (
+            "ยังไม่ได้ตั้งค่า GEMINI_API_KEY หรือ OPENROUTER_API_KEY ใน Streamlit Secrets "
+            "กรุณาใส่ API Key ด้านล่างเพื่อเริ่มใช้งานชั่วคราว"
+        )
+        key_input_lbl = "ใส่ Gemini API Key (AQ. / AIza) หรือ OpenRouter Key (sk-or-v1-...)"
     else:
         page_header_fn(
             "DASHBOARD AI ASSISTANT",
@@ -575,11 +609,19 @@ def render_slave_chatbot_page(
         thinking_txt = "SLAVE (ทาส) is checking the dashboard data..."
         scope_title = "Dedicated Scope: FruitBlend24 Dashboard Only"
         scope_sub = "Explains functionality · Cites exact figures & Excel sheets · Answers related analytics · Guides dashboard usage"
-        no_key_msg = "OPENROUTER_API_KEY was not found in Streamlit Secrets. Enter your OpenRouter API key (sk-or-v1-...) below for this session."
-        key_input_lbl = "Enter OpenRouter API Key (sk-or-v1-...)"
+        no_key_msg = (
+            "Neither GEMINI_API_KEY nor OPENROUTER_API_KEY was found in Streamlit Secrets. "
+            "Enter an API key below for this session."
+        )
+        key_input_lbl = "Enter Gemini API Key (AQ. / AIza) or OpenRouter Key (sk-or-v1-...)"
 
     api_key = get_api_key()
-    default_badge = "OpenRouter Free" if api_key.startswith("sk-or-") else "Gemini Flash"
+    provider = _detect_provider(api_key) if api_key else ""
+    if provider and st.session_state.get("slave_active_provider") != provider:
+        st.session_state["slave_active_provider"] = provider
+        st.session_state.pop("slave_active_model", None)
+
+    default_badge = "OpenRouter Free" if provider == "openrouter" else "Gemini Flash"
     status_text = (
         f"Ready · {st.session_state.get('slave_active_model', default_badge)}"
         if api_key
@@ -604,9 +646,9 @@ def render_slave_chatbot_page(
                 st.rerun()
             else:
                 st.error(
-                    "รูปแบบ API Key ไม่ถูกต้องครับ (ต้องขึ้นต้นด้วย sk-or- หรือ AIza และไม่มีเว้นวรรค)"
+                    "รูปแบบ API Key ไม่ถูกต้องครับ (ต้องขึ้นต้นด้วย AQ., AIza หรือ sk-or- และไม่มีเว้นวรรค)"
                     if lang == "th"
-                    else "Invalid API key format (must start with sk-or- or AIza with no spaces)."
+                    else "Invalid API key format (must start with AQ., AIza, or sk-or- with no spaces)."
                 )
         return
 
@@ -652,24 +694,25 @@ def render_slave_chatbot_page(
                         history=st.session_state["slave_chat_messages"],
                     )
                     st.session_state["slave_active_model"] = used_model
+                    st.session_state["slave_active_provider"] = provider
                 except Exception as exc:
                     err_str = str(exc)
-                    privacy_hint = ""
-                    if "data policy" in err_str.lower() or "404" in err_str:
-                        privacy_hint = (
-                            "\n\n**วิธีแก้:** เข้าไปที่ `https://openrouter.ai/settings/privacy` แล้วเปิดสิทธิ์ใช้งานโมเดลฟรี (Enable free endpoints that may publish prompts) จากนั้นลองใหม่อีกครั้งครับ"
+                    hint = ""
+                    if provider == "openrouter" and ("data policy" in err_str.lower() or "404" in err_str):
+                        hint = (
+                            "\n\n**วิธีแก้:** เข้าไปที่ `https://openrouter.ai/settings/privacy` แล้วเปิดสิทธิ์ใช้งานโมเดลฟรี (Enable free endpoints) จากนั้นลองใหม่อีกครั้งครับ"
                             if lang == "th"
-                            else "\n\n**Fix:** Visit `https://openrouter.ai/settings/privacy` and enable free model endpoints, then retry."
+                            else "\n\n**Fix:** Visit `https://openrouter.ai/settings/privacy` and enable free endpoints, then retry."
                         )
                     if lang == "th":
                         reply = (
                             f"ขออภัยครับ ไม่สามารถเชื่อมต่อ API ได้ในขณะนี้\n\n"
-                            f"`รายละเอียด: {err_str}`{privacy_hint}"
+                            f"`รายละเอียด: {err_str}`{hint}"
                         )
                     else:
                         reply = (
                             f"Sorry, I could not reach the API right now.\n\n"
-                            f"`Details: {err_str}`{privacy_hint}"
+                            f"`Details: {err_str}`{hint}"
                         )
             st.markdown(reply)
 
